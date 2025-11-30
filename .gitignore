@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+#
+DATA_BIG/
+DATA_SMALL/
+Arbitrage_study.pdf
