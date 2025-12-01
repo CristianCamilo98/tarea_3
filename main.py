@@ -1,7 +1,9 @@
 import os
-import pprint
 import pandas as pd
 from typing import List
+import logging
+
+logging.basicConfig(level=logging.INFO)
 
 market_status_codes_open = {
     "AQUIS": [5308427],
@@ -45,17 +47,19 @@ def extract_info_from_file_name(file_name: str) -> dict:
     }
     return info
 
-def arbitrable_isin(isin: str, dictionary: dict) -> bool:
-    """
-    Params:
-      - isin: The ISIN to check.
-    """
 
-if __name__ == "__main__":
+def process_order_book_files(order_book_files: List, debug: bool = False) -> dict:
+    """
+    Process a list of order book files and organize them by ISIN and MIC.
+    Removes ISINs that have less than two MICs.
+
+    Params:
+      - order_book_files: A list of paths to .gz files.
+    Returns:
+      - A dictionary organized by ISIN -> MIC -> file_type -> file_path
+    """
     dictionary_to_fill = {}
-    DATA_SMALL = "DATA_BIG"
-    qte_datafrapme = pd.DataFrame()
-    order_book_files = extract_order_book_gz_files(DATA_SMALL)
+
     for file in order_book_files:
         info = extract_info_from_file_name(file)
         isin = info["isin"]
@@ -70,8 +74,16 @@ if __name__ == "__main__":
     # Verify that every ISIN has more than one MIC if not display a warning and remove it from the dictionary
     for isin in list(dictionary_to_fill.keys()):
         if len(dictionary_to_fill[isin]) < 2:
-            print(f"Warning: ISIN {isin} has less than two MICs. Removing from dictionary.")
+            if debug:
+                logging.warning(f"ISIN {isin} has less than two MICs. Removing from dictionary.")
             del dictionary_to_fill[isin]
 
-    print("Filled Dictionary:")
-    # pprint.pprint(dictionary_to_fill)
+    return dictionary_to_fill
+
+
+if __name__ == "__main__":
+    DATA_SMALL = "DATA_BIG"
+    qte_datafrapme = pd.DataFrame()
+    order_book_files = extract_order_book_gz_files(DATA_SMALL)
+    dictionary_to_fill = process_order_book_files(order_book_files)
+
