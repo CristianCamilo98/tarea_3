@@ -2,14 +2,17 @@ import os
 import pandas as pd
 from typing import List
 import logging
+import pprint
+import sys
+import tqdm
 
 logging.basicConfig(level=logging.INFO)
 
 market_status_codes_open = {
-    "AQUIS": [5308427],
-    "BME": [5832713, 5832756],
-    "CBOE": [12255233],
-    "TURQUOISE": [7608181]
+    "AQEU": [5308427],
+    "XMAD": [5832713, 5832756],
+    "CEUX": [12255233],
+    "TQEX": [7608181]
 }
 
 def extract_order_book_gz_files(directory: str) -> List:
@@ -64,6 +67,8 @@ def process_order_book_files(order_book_files: List, debug: bool = False) -> dic
         info = extract_info_from_file_name(file)
         isin = info["isin"]
         file_type = info["type"]
+        if file_type == "TRD":
+            continue  # Skip trade files
         mic = info["mic"]
         if isin not in dictionary_to_fill:
             dictionary_to_fill[isin] = {}
@@ -80,10 +85,113 @@ def process_order_book_files(order_book_files: List, debug: bool = False) -> dic
 
     return dictionary_to_fill
 
+def clean_qte_dataframe(qte: pd.DataFrame, sts: pd.DataFrame, mic: str) -> pd.DataFrame:
+    """
+    Clean the QTE dataframe by keeping only rows where the market is in an 'open/continuous trading'
+    state according to the STS file.
+
+    Steps:
+      1. Sort both QTE and STS by epoch.
+      2. Filter STS to the given MIC (and optionally ISIN if needed).
+      3. For each QTE timestamp, attach the latest known market_trading_status from STS
+         at or before that time (piecewise-constant status).
+      4. Keep only those QTE rows whose status is one of the 'open' codes for that MIC.
+    """
+
+    # 0) Defensive copies + sort by epoch
+    qte_sorted = qte.sort_values("epoch").copy()
+    sts_sorted = sts.sort_values("epoch").copy()
+
+    # Keep only relevant columns epoch + market_trading_status
+    sts_mic = sts_sorted[["epoch", "mic", "market_trading_status"]].copy()
+
+
+    # 1) Align each QTE row with the latest STS status at or before its epoch
+    #    direction="backward" means: for each qte.epoch, find the last sts.epoch <= qte.epoch
+    qte_with_status = pd.merge_asof(
+        qte_sorted,
+        sts_mic,
+        on="epoch",
+        direction="backward"
+    )
+
+
+    # 2) Drop QTE rows that have no associated market status (before first STS row)
+    qte_with_status = qte_with_status.dropna(subset=["market_trading_status"])
+
+    # 3) Keep only QTE rows where market_trading_status is one of the "open" codes for this MIC
+    open_codes = set(market_status_codes_open.get(mic, []))
+
+    qte_open = qte_with_status[
+        qte_with_status["market_trading_status"].isin(open_codes)
+    ].copy()
+
+    # Drop the helper column since we no longer need it
+    qte_open = qte_open.drop(columns=["market_trading_status"])
+
+    return qte_open
+
+def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
+    """
+    Build a consolidated order book DataFrame from the provided dictionary.
+
+    Params:
+      - dictionary_to_fill: A dictionary organized by MIC -> file_type -> file_path
+    Returns:
+      - A consolidated pandas DataFrame.
+    """
+
+    mic_dataframes = {}
+    for mic in dictionary_to_fill:
+        file_info = dictionary_to_fill[mic]
+        qte_file = file_info.get("QTE")
+        if qte_file:
+            # 1) Read QTE file
+            df_raw = pd.read_csv(qte_file, compression='gzip',sep=';')
+            df_raw = df_raw[["epoch", "px_bid_0", "qty_bid_0", "px_ask_0", "qty_ask_0"]].copy()
+
+            # 2) Read STS file and clean QTE dataframe
+            sts_file = file_info.get("STS")
+            if sts_file is None:
+                logging.warning(f"No STS file found for MIC {mic}. Skipping cleaning step.")
+                raise ValueError(f"No STS file found for MIC {mic}. Cannot proceed without STS data.")
+            sts_df = pd.read_csv(sts_file, compression='gzip',sep=';')
+            df_clean = clean_qte_dataframe(df_raw, sts_df, mic)
+
+
+            # 3) Keep only the columns we care about from the order book
+            df_book = df_clean[["epoch", "px_bid_0", "qty_bid_0", "px_ask_0", "qty_ask_0"]].copy()
+
+            # 4) Rename columns to include MIC
+            df_book.rename(columns={
+                "px_bid_0": f"px_bid_0_{mic}",
+                "qty_bid_0": f"qty_bid_0_{mic}",
+                "px_ask_0": f"px_ask_0_{mic}",
+                "qty_ask_0": f"qty_ask_0_{mic}"
+            }, inplace=True)
+            mic_dataframes[mic] = df_book
+
+    dfs = []
+    # Merge all MIC dataframes on epoch so that we have a consolidated view of arbitrage opportunities
+    for mic, df in mic_dataframes.items():
+        dfs.append(df.set_index("epoch"))
+
+    consolidated_df = dfs[0]
+    for df in dfs[1:]:
+        # Merge on epoch
+        consolidated_df = pd.merge(consolidated_df, df, on=["epoch"], how="outer")
+
+    # Order by epoch
+    consolidated_df.sort_values(by="epoch", inplace=True)
+    return consolidated_df
 
 if __name__ == "__main__":
-    DATA_SMALL = "DATA_BIG"
+    DATA_SMALL = "DATA_SMALL"
     qte_datafrapme = pd.DataFrame()
     order_book_files = extract_order_book_gz_files(DATA_SMALL)
-    dictionary_to_fill = process_order_book_files(order_book_files)
+    dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
+
+    for isin in tqdm.tqdm(dictionary_to_fill.keys()):
+        consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
+        print(consolidated_df.info())
 
