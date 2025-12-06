@@ -85,6 +85,29 @@ def process_order_book_files(order_book_files: List, debug: bool = False) -> dic
 
     return dictionary_to_fill
 
+def clean_vendor_magic_numbers(df: pd.DataFrame, debug: bool = False) -> pd.DataFrame:
+    """
+    Clean vendor-specific magic numbers from the DataFrame. When px_ask_0 has the values of:
+        - 666666.666
+        - 999999.999
+        - 999999.989
+        - 999999.988
+        - 999999.979
+        - 999999.123
+
+    Params:
+      - df: A pandas DataFrame to clean.
+    Returns:
+      - A cleaned pandas DataFrame.
+    """
+    magic_numbers = {666666.666, 999999.999, 999999.989, 999999.988, 999999.979, 999999.123}
+    df_cleaned = df[~df["px_ask_0"].isin(magic_numbers)].copy()
+    if debug:
+        num_removed = len(df) - len(df_cleaned)
+        logging.info(f"Removed {num_removed} rows with vendor magic numbers.")
+
+    return df_cleaned
+
 def clean_qte_dataframe(qte: pd.DataFrame, sts: pd.DataFrame, mic: str) -> pd.DataFrame:
     """
     Clean the QTE dataframe by keeping only rows where the market is in an 'open/continuous trading'
@@ -156,6 +179,10 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
                 logging.warning(f"No STS file found for MIC {mic}. Skipping cleaning step.")
                 raise ValueError(f"No STS file found for MIC {mic}. Cannot proceed without STS data.")
             sts_df = pd.read_csv(sts_file, compression='gzip',sep=';')
+
+            # Clean vendor magic numbers
+            df_raw = clean_vendor_magic_numbers(df_raw, debug=True)
+            # Clean QTE dataframe based on STS market status
             df_clean = clean_qte_dataframe(df_raw, sts_df, mic)
 
 
@@ -189,9 +216,8 @@ if __name__ == "__main__":
     DATA_SMALL = "DATA_SMALL"
     qte_datafrapme = pd.DataFrame()
     order_book_files = extract_order_book_gz_files(DATA_SMALL)
-    dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
+    dictionary_to_fill = process_order_book_files(order_book_files)
 
     for isin in tqdm.tqdm(dictionary_to_fill.keys()):
         consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
-        print(consolidated_df.info())
 
