@@ -2,6 +2,7 @@ import os
 import pandas as pd
 from typing import List
 import logging
+import numpy as np
 import pprint
 import sys
 import tqdm
@@ -243,9 +244,75 @@ def arbitrage_opportunities(consolidated_df: pd.DataFrame) -> pd.DataFrame:
     # 4) Rising edge: True only when an opportunity *starts*
     df["arbitrage_prev"] = df["arbitrage_opportunity"].shift(1, fill_value=False)
     df["new_opportunity"] = df["arbitrage_opportunity"] & ~df["arbitrage_prev"]
-    print(df.tail(50))
 
     return df
+
+def compute_arbitrage_profits(consolidated_df: pd.DataFrame, debug: bool = False) -> pd.DataFrame:
+    """
+    Given a consolidated order book DataFrame that already contains:
+      - global_max_bid
+      - global_min_ask
+      - new_opportunity (rising edge indicator)
+
+    Return a DataFrame with ONE ROW PER TRADE (i.e. per new_opportunity),
+    including venues, quantities and profit.
+    """
+
+    # 0) Start from a copy and filter to rows where we actually trade
+    df = consolidated_df.copy()
+    trades = df[df["new_opportunity"]].copy()
+
+    if trades.empty:
+        return trades
+
+    # 1) Identify price columns (same as before, but now only on trades subset)
+    bid_cols = [c for c in trades.columns if c.startswith("px_bid_0_")]
+    ask_cols = [c for c in trades.columns if c.startswith("px_ask_0_")]
+
+    # 2) For each trade row, find MICs for best bid / best ask
+    trades["mic_max_bid"] = (
+        trades[bid_cols]
+        .idxmax(axis=1)                            # e.g. "px_bid_0_XMAD"
+        .str.replace("px_bid_0_", "", regex=False)  # -> "XMAD"
+    )
+
+    trades["mic_min_ask"] = (
+        trades[ask_cols]
+        .idxmin(axis=1)                            # e.g. "px_ask_0_TQEX"
+        .str.replace("px_ask_0_", "", regex=False)  # -> "TQEX"
+    )
+
+    # 3) Get corresponding quantities from those MICs, find the bid/ask qty columns for the best prices
+    def get_bid_qty(row):
+        mic = row["mic_max_bid"]
+        col = f"qty_bid_0_{mic}"
+        return row.get(col, np.nan)
+
+    def get_ask_qty(row):
+        mic = row["mic_min_ask"]
+        col = f"qty_ask_0_{mic}"
+        return row.get(col, np.nan)
+
+    trades["bid_qty_max"] = trades.apply(get_bid_qty, axis=1)
+    trades["ask_qty_min"] = trades.apply(get_ask_qty, axis=1)
+
+
+    # 4) Trade quantity and spread
+    trades["trade_qty"] = trades[["bid_qty_max", "ask_qty_min"]].min(axis=1)
+    trades["spread"] = trades["global_max_bid"] - trades["global_min_ask"]
+
+    # 5) Profit per trade (for this simplified model)
+    trades["profit"] = trades["spread"] * trades["trade_qty"]
+
+
+    if debug:
+        # 6) Summary
+        total_profit = trades["profit"].sum()
+        num_trades = len(trades)
+        logging.info(f"Number of distinct trades: {num_trades}")
+        logging.info(f"Total profit from these trades: {total_profit:.2f}")
+
+    return trades
 
 
 if __name__ == "__main__":
@@ -255,8 +322,16 @@ if __name__ == "__main__":
     dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
 
     # for isin in tqdm.tqdm(dictionary_to_fill.keys()):
+    total_benefit=0
     for isin in dictionary_to_fill.keys():
         print(f"Processing ISIN: {isin}")
         consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
         arbitrage_df = arbitrage_opportunities(consolidated_df)
+        computed_df = compute_arbitrage_profits(arbitrage_df)
+        if computed_df.empty:
+            logging.info(f"No arbitrage opportunities found for ISIN {isin}.")
+            continue
+        total_benefit += computed_df["profit"].sum()
 
+
+    print(f"Total benefit across all ISINs: {total_benefit:.2f}")
