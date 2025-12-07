@@ -166,6 +166,7 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
 
     mic_dataframes = {}
     for mic in dictionary_to_fill:
+        print(f"Processing MIC: {mic}")
         file_info = dictionary_to_fill[mic]
         qte_file = file_info.get("QTE")
         if qte_file:
@@ -181,7 +182,7 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
             sts_df = pd.read_csv(sts_file, compression='gzip',sep=';')
 
             # Clean vendor magic numbers
-            df_raw = clean_vendor_magic_numbers(df_raw, debug=True)
+            df_raw = clean_vendor_magic_numbers(df_raw, debug=False)
             # Clean QTE dataframe based on STS market status
             df_clean = clean_qte_dataframe(df_raw, sts_df, mic)
 
@@ -201,23 +202,61 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
     dfs = []
     # Merge all MIC dataframes on epoch so that we have a consolidated view of arbitrage opportunities
     for mic, df in mic_dataframes.items():
+        df.sort_values("epoch")
+        # REVIEW LATER # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+        df = df.drop_duplicates(subset="epoch", keep="last") #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+        # REVIEW LATER # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
         dfs.append(df.set_index("epoch"))
 
-    consolidated_df = dfs[0]
-    for df in dfs[1:]:
-        # Merge on epoch
-        consolidated_df = pd.merge(consolidated_df, df, on=["epoch"], how="outer")
+    tape_consolidated = pd.concat(dfs, axis=1)
+    tape_consolidated = tape_consolidated.sort_index().ffill()
 
-    # Order by epoch
-    consolidated_df.sort_values(by="epoch", inplace=True)
-    return consolidated_df
+    return tape_consolidated
+
+def arbitrage_opportunities(consolidated_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Identify arbitrage opportunities in the consolidated order book DataFrame.
+
+    Params:
+      - consolidated_df: A consolidated pandas DataFrame.
+    Returns:
+        - A DataFrame with identified arbitrage opportunities adding the following columns:
+            - global_max_bid: The highest bid price across all MICs.
+            - global_min_ask: The lowest ask price across all MICs.
+            - arbitrage_opportunity: A boolean flag indicating if an arbitrage opportunity exists at that timestamp.
+            - new_opportunity: A boolean flag indicating if a new arbitrage opportunity has started
+    """
+
+    df = consolidated_df.sort_index().copy()  # ensure time order, avoid side-effects
+
+    # 1) Identify bid/ask columns
+    bid_cols = [col for col in df.columns if col.startswith("px_bid_0_")]
+    ask_cols = [col for col in df.columns if col.startswith("px_ask_0_")]
+
+    # 2) Global best prices across mics
+    df["global_max_bid"] = df[bid_cols].max(axis=1)
+    df["global_min_ask"] = df[ask_cols].min(axis=1)
+
+    # 3) Pointwise arbitrage flag (snapshot-level)
+    df["arbitrage_opportunity"] = df["global_max_bid"] > df["global_min_ask"]
+
+    # 4) Rising edge: True only when an opportunity *starts*
+    df["arbitrage_prev"] = df["arbitrage_opportunity"].shift(1, fill_value=False)
+    df["new_opportunity"] = df["arbitrage_opportunity"] & ~df["arbitrage_prev"]
+    print(df.tail(50))
+
+    return df
+
 
 if __name__ == "__main__":
     DATA_SMALL = "DATA_SMALL"
     qte_datafrapme = pd.DataFrame()
     order_book_files = extract_order_book_gz_files(DATA_SMALL)
-    dictionary_to_fill = process_order_book_files(order_book_files)
+    dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
 
-    for isin in tqdm.tqdm(dictionary_to_fill.keys()):
+    # for isin in tqdm.tqdm(dictionary_to_fill.keys()):
+    for isin in dictionary_to_fill.keys():
+        print(f"Processing ISIN: {isin}")
         consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
+        arbitrage_df = arbitrage_opportunities(consolidated_df)
 
