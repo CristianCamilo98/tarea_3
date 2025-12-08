@@ -168,6 +168,8 @@ def build_consolidated_tape(dictionary_to_fill: dict,debug: bool = False) -> pd.
     """
 
     mic_dataframes = {}
+    last_epoch_by_mic = {}
+
     for mic in dictionary_to_fill:
         if debug:
             logging.info(f"Processing MIC: {mic}")
@@ -190,30 +192,39 @@ def build_consolidated_tape(dictionary_to_fill: dict,debug: bool = False) -> pd.
             # Clean QTE dataframe based on STS market status
             df_clean = clean_qte_dataframe(df_raw, sts_df, mic)
 
-
             # 3) Keep only the columns we care about from the order book
             df_book = df_clean[["epoch", "px_bid_0", "qty_bid_0", "px_ask_0", "qty_ask_0"]].copy()
 
-            # 4) Rename columns to include MIC
+            # Order + remove duplicates by epoch, keeping the last occurrence
+            df_book = df_book.sort_values("epoch")
+            df_book = df_book.drop_duplicates(subset="epoch", keep="last")
+
+            # Record last epoch for this MIC
+            last_epoch_by_mic[mic] = df_book["epoch"].max()
+
             df_book.rename(columns={
                 "px_bid_0": f"px_bid_0_{mic}",
                 "qty_bid_0": f"qty_bid_0_{mic}",
                 "px_ask_0": f"px_ask_0_{mic}",
                 "qty_ask_0": f"qty_ask_0_{mic}"
             }, inplace=True)
+
             mic_dataframes[mic] = df_book
 
-    dfs = []
-    # Merge all MIC dataframes on epoch so that we have a consolidated view of arbitrage opportunities
-    for mic, df in mic_dataframes.items():
-        df.sort_values("epoch")
-        # REVIEW LATER # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        df = df.drop_duplicates(subset="epoch", keep="last") #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        # REVIEW LATER # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        dfs.append(df.set_index("epoch"))
-
+    # Consolidate all MIC dataframes
+    dfs = [df.set_index("epoch") for df in mic_dataframes.values()]
     tape_consolidated = pd.concat(dfs, axis=1)
     tape_consolidated = tape_consolidated.sort_index().ffill()
+
+    # 4) Set to NaN any data beyond the last known epoch for each MIC
+    for mic, last_epoch in last_epoch_by_mic.items():
+        cols = [
+            f"px_bid_0_{mic}",
+            f"qty_bid_0_{mic}",
+            f"px_ask_0_{mic}",
+            f"qty_ask_0_{mic}",
+        ]
+        tape_consolidated.loc[tape_consolidated.index > last_epoch, cols] = np.nan
 
     return tape_consolidated
 
@@ -343,14 +354,19 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
     ask_cols = [c for c in df.columns if c.startswith("px_ask_0_")]
 
     # 3) Find the mic for best bid / best ask at signal time
-    df["mix_max_bid"] = (
-        df[bid_cols]
-        .idxmax(axis=1)
+    df["mic_max_bid"] = pd.Series(index=df.index, dtype="object")
+    df["mic_min_ask"] = pd.Series(index=df.index, dtype="object")
+
+    valid_bid_rows = df[bid_cols].notna().any(axis=1)
+    df.loc[valid_bid_rows, "mic_max_bid"] = (
+        df.loc[valid_bid_rows, bid_cols]
+        .idxmax(axis=1)  # aquí ya no hay all-NaN
         .str.replace("px_bid_0_", "", regex=False)
     )
 
-    df["mic_min_ask"] = (
-        df[ask_cols]
+    valid_ask_rows = df[ask_cols].notna().any(axis=1)
+    df.loc[valid_ask_rows, "mic_min_ask"] = (
+        df.loc[valid_ask_rows, ask_cols]
         .idxmin(axis=1)
         .str.replace("px_ask_0_", "", regex=False)
     )
@@ -384,7 +400,7 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
         spread = max_bid - min_ask
 
         buy_mic = row_exec["mic_min_ask"]
-        sell_mic = row_exec["mix_max_bid"]
+        sell_mic = row_exec["mic_max_bid"]
 
         # Quantities at execution time
         bid_qty_col = f"qty_bid_0_{sell_mic}"
@@ -432,7 +448,7 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
     return trades_df
 
 if __name__ == "__main__":
-    DATA_SMALL = "DATA_BIG"
+    DATA_SMALL = "DATA_SMALL"
     qte_datafrapme = pd.DataFrame()
     order_book_files = extract_order_book_gz_files(DATA_SMALL)
     dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
