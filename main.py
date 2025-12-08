@@ -446,37 +446,49 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
 
     return trades_df
 
-def deliverable_1_money_table(
+def precompute_arbitrage_by_isin(
     dictionary_to_fill: dict,
+    debug: bool = False
+) -> dict:
+    """
+    Precompute consolidated tapes and arbitrage opportunities for each ISIN.
+
+    Returns:
+        dict[isin] -> arbitrage_df (output of arbitrage_opportunities)
+    """
+    precomputed = {}
+
+    for isin, mic_dict in tqdm.tqdm(dictionary_to_fill.items(), desc="Precomputing Arbitrage by ISIN"):
+        if debug:
+            logging.info(f"[precompute] Processing ISIN: {isin}")
+
+        consolidated_df = build_consolidated_tape(mic_dict, debug=debug)
+        arbitrage_df = arbitrage_opportunities(consolidated_df)
+        precomputed[isin] = arbitrage_df
+
+    return precomputed
+
+
+def deliverable_1_money_table(
+    precomputed_by_isin: dict,
     latencies_us: List[int],
     debug: bool = False
 ) -> pd.DataFrame:
     """
     Deliverable 1: 'Money Table'
 
-    For each latency (in microseconds), compute the total realized profit
-    across all ISINs in `dictionary_to_fill`.
-
-    Returns:
-        DataFrame indexed by latency_us with one column:
-          - total_profit: total realized profit across all ISINs
+    Using precomputed arbitrage DataFrames per ISIN, compute total realized
+    profit across all ISINs for each latency.
     """
     results = []
 
     for latency in tqdm.tqdm(latencies_us, desc="Computing Money Table"):
         total_profit = 0.0
 
-        for isin, mic_dict in dictionary_to_fill.items():
+        for isin, arb_df in precomputed_by_isin.items():
             if debug:
-                logging.info(f"[latency={latency}] Processing ISIN: {isin}")
+                logging.info(f"[latency={latency}] ISIN: {isin}")
 
-            # 1) Build tape for this ISIN
-            consolidated_df = build_consolidated_tape(mic_dict, debug=debug)
-
-            # 2) Find arbitrage opportunities
-            arb_df = arbitrage_opportunities(consolidated_df)
-
-            # 3) Simulate trades with this latency
             trades_df = compute_arbitrage_profits_with_latency(
                 arb_df,
                 latency_us=latency,
@@ -498,7 +510,6 @@ def deliverable_1_money_table(
         .set_index("latency_us")
         .sort_index()
     )
-
     return money_table
 
 def deliverable_2_decay_chart(money_table: pd.DataFrame, title: str = None) -> None:
@@ -522,31 +533,23 @@ def deliverable_2_decay_chart(money_table: pd.DataFrame, title: str = None) -> N
     plt.show()
 
 def deliverable_3_top_opportunities(
-    dictionary_to_fill: dict,
+    precomputed_by_isin: dict,
     latency_us: int = 0,
     top_n: int = 5,
     debug: bool = False
 ) -> pd.DataFrame:
     """
-    Deliverable 3: Top opportunities at a given latency (default 0 µs).
+    Deliverable 3: Top opportunities at a given latency (default 0 µs),
+    reusing precomputed arbitrage DataFrames per ISIN.
 
-    For each ISIN, compute total realized profit at `latency_us` and
-    return the Top N ISINs ranked by profit (descending).
-
-    Returns:
-        DataFrame with columns:
-          - isin
-          - total_profit
-        indexed by isin, sorted descending by total_profit.
+    precomputed_by_isin: dict[isin] -> arbitrage_df (output of arbitrage_opportunities)
     """
     rows = []
 
-    for isin, mic_dict in dictionary_to_fill.items():
+    for isin, arb_df in precomputed_by_isin.items():
         if debug:
             logging.info(f"[TopOpp latency={latency_us}] Processing ISIN: {isin}")
 
-        consolidated_df = build_consolidated_tape(mic_dict, debug=debug)
-        arb_df = arbitrage_opportunities(consolidated_df)
         trades_df = compute_arbitrage_profits_with_latency(
             arb_df,
             latency_us=latency_us,
@@ -573,6 +576,7 @@ def deliverable_3_top_opportunities(
     return top_df
 
 
+
 if __name__ == "__main__":
     DATA = "DATA_BIG"
     # DATA = "DATA_SMALL"  # Para pruebas rápidas
@@ -582,16 +586,14 @@ if __name__ == "__main__":
     order_book_files = extract_order_book_gz_files(DATA)
     dictionary_to_fill = process_order_book_files(order_book_files, debug=debug)
 
+    # 2) Precomputar tapes + arbitraje por ISIN (solo una vez)
+    precomputed_by_isin = precompute_arbitrage_by_isin(dictionary_to_fill, debug=debug)
+
     # Latencias en microsegundos que quieres evaluar
     latencies_us = [0, 100, 500, 1000, 2000, 3000, 4000,
                     5000, 10000, 15000, 20000, 30000, 50000, 100000]
 
-    # === Deliverable 1: Money Table ===
-    money_table = deliverable_1_money_table(
-        dictionary_to_fill=dictionary_to_fill,
-        latencies_us=latencies_us,
-        debug=debug
-    )
+    money_table = deliverable_1_money_table(precomputed_by_isin, latencies_us, debug=debug)
 
     print("\n=== Deliverable 1: Money Table (Total Realized Profit by Latency) ===")
     print(money_table)
@@ -603,7 +605,7 @@ if __name__ == "__main__":
     # === Deliverable 3: Top 5 ISINs at 0 latency ===
     print("\n=== Deliverable 3: Top 5 ISINs at 0 latency ===")
     top5_df = deliverable_3_top_opportunities(
-        dictionary_to_fill=dictionary_to_fill,
+        precomputed_by_isin=precomputed_by_isin,
         latency_us=0,
         top_n=5,
         debug=debug
