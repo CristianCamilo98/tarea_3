@@ -446,41 +446,167 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
 
     return trades_df
 
-if __name__ == "__main__":
-    DATA_SMALL = "DATA_SMALL"
-    qte_datafrapme = pd.DataFrame()
-    order_book_files = extract_order_book_gz_files(DATA_SMALL)
-    dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
-    debug = False
+def deliverable_1_money_table(
+    dictionary_to_fill: dict,
+    latencies_us: List[int],
+    debug: bool = False
+) -> pd.DataFrame:
+    """
+    Deliverable 1: 'Money Table'
 
-    latencies_us = [0, 100, 500, 1000, 2000, 3000, 4000, 5000, 10000, 15000, 20000, 30000, 50000, 100000]
-    results = {}
+    For each latency (in microseconds), compute the total realized profit
+    across all ISINs in `dictionary_to_fill`.
 
-    for latency in tqdm.tqdm(latencies_us):
-        total_benefit=0
-        for isin in dictionary_to_fill.keys():
+    Returns:
+        DataFrame indexed by latency_us with one column:
+          - total_profit: total realized profit across all ISINs
+    """
+    results = []
+
+    for latency in tqdm.tqdm(latencies_us, desc="Computing Money Table"):
+        total_profit = 0.0
+
+        for isin, mic_dict in dictionary_to_fill.items():
             if debug:
-                logging.info(f"Processing ISIN: {isin}")
-            consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
-            arbitrage_df = arbitrage_opportunities(consolidated_df)
-            computed_df = compute_arbitrage_profits_with_latency(arbitrage_df, latency_us=latency, debug=debug)
-            if computed_df.empty:
-                if debug:
-                    logging.info(f"No arbitrage opportunities found for ISIN {isin}.")
-                continue
-            total_benefit += computed_df["profit"].sum()
-        results[latency] = total_benefit
+                logging.info(f"[latency={latency}] Processing ISIN: {isin}")
 
-    # Show graph of results
-    latencies = list(results.keys())
-    benefits = list(results.values())
+            # 1) Build tape for this ISIN
+            consolidated_df = build_consolidated_tape(mic_dict, debug=debug)
+
+            # 2) Find arbitrage opportunities
+            arb_df = arbitrage_opportunities(consolidated_df)
+
+            # 3) Simulate trades with this latency
+            trades_df = compute_arbitrage_profits_with_latency(
+                arb_df,
+                latency_us=latency,
+                debug=debug
+            )
+
+            if trades_df.empty:
+                continue
+
+            total_profit += trades_df["profit"].sum()
+
+        results.append({
+            "latency_us": latency,
+            "total_profit": total_profit,
+        })
+
+    money_table = (
+        pd.DataFrame(results)
+        .set_index("latency_us")
+        .sort_index()
+    )
+
+    return money_table
+
+def deliverable_2_decay_chart(money_table: pd.DataFrame, title: str = None) -> None:
+    """
+    Deliverable 2: 'Decay Chart'
+
+    Plot a line chart of total_profit vs latency_us from the Money Table.
+    """
     plt.figure(figsize=(10, 6))
-    sns.lineplot(x=latencies, y=benefits, marker='o')
-    plt.title('Total Arbitrage Benefit vs Latency')
-    plt.xlabel('Latency (ms)')
-    plt.ylabel('Total Arbitrage Benefit')
+
+    # Convert latency to milliseconds for nicer axis, if quieres:
+    x_ms = money_table.index / 1000.0  # microseconds -> milliseconds
+
+    sns.lineplot(x=x_ms, y=money_table["total_profit"], marker='o')
+    plt.title("Total Arbitrage Profit vs Latency")
+    plt.xlabel("Latency (ms)")
+    plt.ylabel("Total Realized Profit")
     plt.grid(True)
+    plt.tight_layout()
+    plt.savefig('arbitrage_decay_chart.png')
     plt.show()
 
+def deliverable_3_top_opportunities(
+    dictionary_to_fill: dict,
+    latency_us: int = 0,
+    top_n: int = 5,
+    debug: bool = False
+) -> pd.DataFrame:
+    """
+    Deliverable 3: Top opportunities at a given latency (default 0 µs).
 
-    print(f"Total benefit across all ISINs: {total_benefit:.2f}")
+    For each ISIN, compute total realized profit at `latency_us` and
+    return the Top N ISINs ranked by profit (descending).
+
+    Returns:
+        DataFrame with columns:
+          - isin
+          - total_profit
+        indexed by isin, sorted descending by total_profit.
+    """
+    rows = []
+
+    for isin, mic_dict in dictionary_to_fill.items():
+        if debug:
+            logging.info(f"[TopOpp latency={latency_us}] Processing ISIN: {isin}")
+
+        consolidated_df = build_consolidated_tape(mic_dict, debug=debug)
+        arb_df = arbitrage_opportunities(consolidated_df)
+        trades_df = compute_arbitrage_profits_with_latency(
+            arb_df,
+            latency_us=latency_us,
+            debug=debug
+        )
+
+        if trades_df.empty:
+            total_profit = 0.0
+        else:
+            total_profit = trades_df["profit"].sum()
+
+        rows.append({
+            "isin": isin,
+            "total_profit": total_profit,
+        })
+
+    top_df = (
+        pd.DataFrame(rows)
+        .set_index("isin")
+        .sort_values("total_profit", ascending=False)
+        .head(top_n)
+    )
+
+    return top_df
+
+
+if __name__ == "__main__":
+    DATA = "DATA_BIG"
+    # DATA = "DATA_SMALL"  # Para pruebas rápidas
+    debug = False
+
+    # 1) Cargar ficheros y construir el diccionario ISIN -> MIC -> tipo -> path
+    order_book_files = extract_order_book_gz_files(DATA)
+    dictionary_to_fill = process_order_book_files(order_book_files, debug=debug)
+
+    # Latencias en microsegundos que quieres evaluar
+    latencies_us = [0, 100, 500, 1000, 2000, 3000, 4000,
+                    5000, 10000, 15000, 20000, 30000, 50000, 100000]
+
+    # === Deliverable 1: Money Table ===
+    money_table = deliverable_1_money_table(
+        dictionary_to_fill=dictionary_to_fill,
+        latencies_us=latencies_us,
+        debug=debug
+    )
+
+    print("\n=== Deliverable 1: Money Table (Total Realized Profit by Latency) ===")
+    print(money_table)
+
+    # === Deliverable 2: Decay Chart ===
+    print("\n=== Deliverable 2: Decay Chart ===")
+    deliverable_2_decay_chart(money_table)
+
+    # === Deliverable 3: Top 5 ISINs at 0 latency ===
+    print("\n=== Deliverable 3: Top 5 ISINs at 0 latency ===")
+    top5_df = deliverable_3_top_opportunities(
+        dictionary_to_fill=dictionary_to_fill,
+        latency_us=0,
+        top_n=5,
+        debug=debug
+    )
+    print(top5_df)
+
