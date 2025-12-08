@@ -8,6 +8,7 @@ import sys
 import tqdm
 import seaborn as sns
 import matplotlib.pyplot as plt
+from concurrent.futures import ProcessPoolExecutor
 
 logging.basicConfig(level=logging.INFO)
 
@@ -468,45 +469,65 @@ def precompute_arbitrage_by_isin(
 
     return precomputed
 
+def _total_profit_for_latency(args):
+    """
+    Helper for parallelization.
+    args: (latency_us, precomputed_by_isin)
+
+    Returns:
+        (latency_us, total_profit)
+    """
+    latency_us, precomputed_by_isin = args
+    total_profit = 0.0
+
+    for _, arb_df in precomputed_by_isin.items():
+        trades_df = compute_arbitrage_profits_with_latency(
+            arb_df,
+            latency_us=latency_us,
+            debug=False
+        )
+
+        if trades_df.empty:
+            continue
+
+        total_profit += trades_df["profit"].sum()
+
+    return latency_us, total_profit
+
 
 def deliverable_1_money_table(
     precomputed_by_isin: dict,
     latencies_us: List[int],
-    debug: bool = False
+    max_workers: int | None = None
 ) -> pd.DataFrame:
     """
-    Deliverable 1: 'Money Table'
+    Deliverable 1 (versión paralela): 'Money Table'
 
-    Using precomputed arbitrage DataFrames per ISIN, compute total realized
-    profit across all ISINs for each latency.
+    Paraleliza sobre las latencias usando ProcessPoolExecutor.
+
+    precomputed_by_isin: dict[isin] -> arbitrage_df
+    latencies_us: lista de latencias (en microsegundos)
+
+    Returns:
+        DataFrame indexado por latency_us con columna:
+          - total_profit
     """
-    results = []
+    # Preparamos las tareas: cada tarea lleva (latency_us, precomputed_by_isin)
+    tasks = [(lat, precomputed_by_isin) for lat in latencies_us]
 
-    for latency in tqdm.tqdm(latencies_us, desc="Computing Money Table"):
-        total_profit = 0.0
-
-        for isin, arb_df in precomputed_by_isin.items():
-            if debug:
-                logging.info(f"[latency={latency}] ISIN: {isin}")
-
-            trades_df = compute_arbitrage_profits_with_latency(
-                arb_df,
-                latency_us=latency,
-                debug=debug
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        # Usamos tqdm para ver progreso sobre las latencias
+        results = list(
+            tqdm.tqdm(
+                executor.map(_total_profit_for_latency, tasks),
+                total=len(tasks),
+                desc="Computing Money Table (parallel)"
             )
+        )
 
-            if trades_df.empty:
-                continue
-
-            total_profit += trades_df["profit"].sum()
-
-        results.append({
-            "latency_us": latency,
-            "total_profit": total_profit,
-        })
-
+    # results es una lista de tuplas: (latency_us, total_profit)
     money_table = (
-        pd.DataFrame(results)
+        pd.DataFrame(results, columns=["latency_us", "total_profit"])
         .set_index("latency_us")
         .sort_index()
     )
@@ -593,7 +614,7 @@ if __name__ == "__main__":
     latencies_us = [0, 100, 500, 1000, 2000, 3000, 4000,
                     5000, 10000, 15000, 20000, 30000, 50000, 100000]
 
-    money_table = deliverable_1_money_table(precomputed_by_isin, latencies_us, debug=debug)
+    money_table = deliverable_1_money_table(precomputed_by_isin, latencies_us, max_workers=max(1, int(os.cpu_count() * 0.8)))
 
     print("\n=== Deliverable 1: Money Table (Total Realized Profit by Latency) ===")
     print(money_table)
