@@ -6,6 +6,8 @@ import numpy as np
 import pprint
 import sys
 import tqdm
+import seaborn as sns
+import matplotlib.pyplot as plt
 
 logging.basicConfig(level=logging.INFO)
 
@@ -155,7 +157,7 @@ def clean_qte_dataframe(qte: pd.DataFrame, sts: pd.DataFrame, mic: str) -> pd.Da
 
     return qte_open
 
-def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
+def build_consolidated_tape(dictionary_to_fill: dict,debug: bool = False) -> pd.DataFrame:
     """
     Build a consolidated order book DataFrame from the provided dictionary.
 
@@ -167,7 +169,8 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
 
     mic_dataframes = {}
     for mic in dictionary_to_fill:
-        print(f"Processing MIC: {mic}")
+        if debug:
+            logging.info(f"Processing MIC: {mic}")
         file_info = dictionary_to_fill[mic]
         qte_file = file_info.get("QTE")
         if qte_file:
@@ -180,7 +183,7 @@ def build_consolidated_tape(dictionary_to_fill: dict) -> pd.DataFrame:
             if sts_file is None:
                 logging.warning(f"No STS file found for MIC {mic}. Skipping cleaning step.")
                 raise ValueError(f"No STS file found for MIC {mic}. Cannot proceed without STS data.")
-            sts_df = pd.read_csv(sts_file, compression='gzip',sep=';')
+            sts_df = pd.read_csv(sts_file, compression='gzip', sep=';')
 
             # Clean vendor magic numbers
             df_raw = clean_vendor_magic_numbers(df_raw, debug=False)
@@ -314,24 +317,155 @@ def compute_arbitrage_profits(consolidated_df: pd.DataFrame, debug: bool = False
 
     return trades
 
+def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latency_ms: int, debug: bool = False) -> pd.DataFrame:
+    """
+    Simulate arbitrage trades with a given latency in milliseconds, using real time.
+
+    For each new_opportunity (rising edge) at epoch = t_signal:
+      - compute target execution time t_exec_target = t_signal + latency_ms * 1000 (µs)
+      - find the first snapshot with epoch >= t_exec_target
+      - ALWAYS execute buy+sell there (if there is volume), even if spread <= 0
+        profit = (max_bid - min_ask) * min(bid_qty, ask_qty)
+
+    Returns:
+      DataFrame with one row per trade (per new_opportunity), including
+      detection time, execution time, venues, quantities and profit (can be negative).
+    """
+    df = consolidated_df.sort_index().copy()
+
+    # 1) Identify arbitrage signal times
+    signals = df[df["new_opportunity"]].copy()
+    if signals.empty:
+        return signals
+
+    # 2) Identify price columns
+    bid_cols = [c for c in df.columns if c.startswith("px_bid_0_")]
+    ask_cols = [c for c in df.columns if c.startswith("px_ask_0_")]
+
+    # 3) Find the mic for best bid / best ask at signal time
+    df["mix_max_bid"] = (
+        df[bid_cols]
+        .idxmax(axis=1)
+        .str.replace("px_bid_0_", "", regex=False)
+    )
+
+    df["mic_min_ask"] = (
+        df[ask_cols]
+        .idxmin(axis=1)
+        .str.replace("px_ask_0_", "", regex=False)
+    )
+
+
+    # 4) Prepare for fast time lookups
+    index_values = df.index.to_numpy()
+    n = len(df)
+    latency_us = latency_ms * 1000
+
+    trades = []
+
+    for signal_epoch in signals.index:
+        #4.1 Detection time t_signal
+        t_signal = int(signal_epoch)
+
+        #4.2 Target execution time
+        t_exec_target = t_signal + latency_us
+
+        #4.3 Find first index >= t_exec_target
+        pos = index_values.searchsorted(t_exec_target, side='left')
+        if pos >= n:
+            continue  # No data at or after t_exec_target
+
+        exec_epoch = index_values[pos]
+        row_exec = df.iloc[pos]
+
+        # Prices at execution time
+        max_bid = row_exec["global_max_bid"]
+        min_ask = row_exec["global_min_ask"]
+        spread = max_bid - min_ask
+
+        buy_mic = row_exec["mic_min_ask"]
+        sell_mic = row_exec["mix_max_bid"]
+
+        # Quantities at execution time
+        bid_qty_col = f"qty_bid_0_{sell_mic}"
+        ask_qty_col = f"qty_ask_0_{buy_mic}"
+
+        bid_qty = row_exec.get(bid_qty_col, np.nan)
+        ask_qty = row_exec.get(ask_qty_col, np.nan)
+
+        # How much we can trade
+        trade_qty = min(bid_qty, ask_qty)
+
+        if np.isnan(trade_qty) or trade_qty <= 0:
+            trade_qty = 0.0
+            profit = 0.0
+        else:
+            profit = spread * trade_qty
+
+        trades.append({
+            "signal_epoch": signal_epoch,
+            "exec_epoch": exec_epoch,
+            "latency_ms": latency_ms,
+            "max_bid": max_bid,
+            "min_ask": min_ask,
+            "spread": spread,
+            "trade_qty": trade_qty,
+            "profit": profit,
+            "buy_mic": buy_mic,
+            "sell_mic": sell_mic
+        })
+
+    if not trades:
+        return pd.DataFrame(columns=[
+            "signal_epoch", "exec_epoch", "latency_ms", "max_bid",
+            "min_ask", "spread", "trade_qty", "profit", "buy_mic", "sell_mic"
+        ])
+
+    trades_df = pd.DataFrame(trades).set_index("signal_epoch").sort_index()
+
+    if not trades_df.empty:
+        total_profit = trades_df["profit"].sum()
+        num_trades = len(trades_df)
+        if debug:
+            logging.info(f"With latency {latency_ms} ms: Number of trades: {num_trades}, Total profit: {total_profit:.2f}")
+
+    return trades_df
 
 if __name__ == "__main__":
-    DATA_SMALL = "DATA_SMALL"
+    DATA_SMALL = "DATA_BIG"
     qte_datafrapme = pd.DataFrame()
     order_book_files = extract_order_book_gz_files(DATA_SMALL)
     dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
+    debug = False
 
-    # for isin in tqdm.tqdm(dictionary_to_fill.keys()):
-    total_benefit=0
-    for isin in dictionary_to_fill.keys():
-        print(f"Processing ISIN: {isin}")
-        consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
-        arbitrage_df = arbitrage_opportunities(consolidated_df)
-        computed_df = compute_arbitrage_profits(arbitrage_df)
-        if computed_df.empty:
-            logging.info(f"No arbitrage opportunities found for ISIN {isin}.")
-            continue
-        total_benefit += computed_df["profit"].sum()
+    latencies_ms = [0, 5, 10, 25, 50, 100]
+    results = {}
+
+    for latency in tqdm.tqdm(latencies_ms):
+        total_benefit=0
+        for isin in dictionary_to_fill.keys():
+            if debug:
+                logging.info(f"Processing ISIN: {isin}")
+            consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
+            arbitrage_df = arbitrage_opportunities(consolidated_df)
+            computed_df = compute_arbitrage_profits_with_latency(arbitrage_df, latency_ms=latency, debug=debug)
+            if computed_df.empty:
+                if debug:
+                    logging.info(f"No arbitrage opportunities found for ISIN {isin}.")
+                continue
+            total_benefit += computed_df["profit"].sum()
+        results[latency] = total_benefit
+
+    # Show graph of results
+    latencies = list(results.keys())
+    benefits = list(results.values())
+    plt.figure(figsize=(10, 6))
+    sns.lineplot(x=latencies, y=benefits, marker='o')
+    plt.title('Total Arbitrage Benefit vs Latency')
+    plt.xlabel('Latency (ms)')
+    plt.ylabel('Total Arbitrage Benefit')
+    plt.grid(True)
+    plt.show()
 
 
     print(f"Total benefit across all ISINs: {total_benefit:.2f}")
