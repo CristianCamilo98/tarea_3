@@ -328,12 +328,12 @@ def compute_arbitrage_profits(consolidated_df: pd.DataFrame, debug: bool = False
 
     return trades
 
-def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latency_ms: int, debug: bool = False) -> pd.DataFrame:
+def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latency_us: int, debug: bool = False) -> pd.DataFrame:
     """
-    Simulate arbitrage trades with a given latency in milliseconds, using real time.
+    Simulate arbitrage trades with a given latency in microseconds, using real time.
 
     For each new_opportunity (rising edge) at epoch = t_signal:
-      - compute target execution time t_exec_target = t_signal + latency_ms * 1000 (µs)
+      - compute target execution time t_exec_target = t_signal + latency_us
       - find the first snapshot with epoch >= t_exec_target
       - ALWAYS execute buy+sell there (if there is volume), even if spread <= 0
         profit = (max_bid - min_ask) * min(bid_qty, ask_qty)
@@ -375,7 +375,6 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
     # 4) Prepare for fast time lookups
     index_values = df.index.to_numpy()
     n = len(df)
-    latency_us = latency_ms * 1000
 
     trades = []
 
@@ -421,7 +420,7 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
         trades.append({
             "signal_epoch": signal_epoch,
             "exec_epoch": exec_epoch,
-            "latency_ms": latency_ms,
+            "latency_us": latency_us,
             "max_bid": max_bid,
             "min_ask": min_ask,
             "spread": spread,
@@ -433,7 +432,7 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
 
     if not trades:
         return pd.DataFrame(columns=[
-            "signal_epoch", "exec_epoch", "latency_ms", "max_bid",
+            "signal_epoch", "exec_epoch", "latency_us", "max_bid",
             "min_ask", "spread", "trade_qty", "profit", "buy_mic", "sell_mic"
         ])
 
@@ -443,7 +442,7 @@ def compute_arbitrage_profits_with_latency(consolidated_df: pd.DataFrame, latenc
         total_profit = trades_df["profit"].sum()
         num_trades = len(trades_df)
         if debug:
-            logging.info(f"With latency {latency_ms} ms: Number of trades: {num_trades}, Total profit: {total_profit:.2f}")
+            logging.info(f"With latency {latency_us} ms: Number of trades: {num_trades}, Total profit: {total_profit:.2f}")
 
     return trades_df
 
@@ -454,17 +453,17 @@ if __name__ == "__main__":
     dictionary_to_fill = process_order_book_files(order_book_files, debug=False)
     debug = False
 
-    latencies_ms = [0, 5, 10, 25, 50, 100]
+    latencies_us = [0, 100, 500, 1000, 2000, 3000, 4000, 5000, 10000, 15000, 20000, 30000, 50000, 100000]
     results = {}
 
-    for latency in tqdm.tqdm(latencies_ms):
+    for latency in tqdm.tqdm(latencies_us):
         total_benefit=0
         for isin in dictionary_to_fill.keys():
             if debug:
                 logging.info(f"Processing ISIN: {isin}")
             consolidated_df=build_consolidated_tape(dictionary_to_fill[isin])
             arbitrage_df = arbitrage_opportunities(consolidated_df)
-            computed_df = compute_arbitrage_profits_with_latency(arbitrage_df, latency_ms=latency, debug=debug)
+            computed_df = compute_arbitrage_profits_with_latency(arbitrage_df, latency_us=latency, debug=debug)
             if computed_df.empty:
                 if debug:
                     logging.info(f"No arbitrage opportunities found for ISIN {isin}.")
