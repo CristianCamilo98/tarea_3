@@ -467,6 +467,11 @@ def precompute_arbitrage_by_isin(
         arbitrage_df = arbitrage_opportunities(consolidated_df)
         precomputed[isin] = arbitrage_df
 
+    # Count how many opporunities were found in total
+    total_opportunities = sum(
+        arb_df["new_opportunity"].sum() for arb_df in precomputed.values()
+    )
+    print(f"Precomputation complete. Total arbitrage opportunities found across all ISINs: {total_opportunities}")
     return precomputed
 
 def _total_profit_for_latency(args):
@@ -550,7 +555,7 @@ def deliverable_2_decay_chart(money_table: pd.DataFrame, title: str = None) -> N
     plt.ylabel("Total Realized Profit")
     plt.grid(True)
     plt.tight_layout()
-    plt.savefig('arbitrage_decay_chart.png')
+    plt.savefig("report/arbitrage_decay_chart.png")
     plt.show()
 
 def deliverable_3_top_opportunities(
@@ -597,6 +602,124 @@ def deliverable_3_top_opportunities(
     return top_df
 
 
+def profit_per_isin_at_latency(
+    precomputed_by_isin: dict,
+    latency_us: int = 0,
+    debug: bool = False
+) -> pd.DataFrame:
+    """
+    Compute total profit per ISIN at a given latency (default 0 µs).
+
+    Returns:
+        DataFrame indexed by ISIN with one column:
+          - total_profit
+    """
+    rows = []
+
+    for isin, arb_df in precomputed_by_isin.items():
+        if debug:
+            logging.info(f"[ProfitDist latency={latency_us}] ISIN: {isin}")
+
+        trades_df = compute_arbitrage_profits_with_latency(
+            arb_df,
+            latency_us=latency_us,
+            debug=debug
+        )
+
+        if trades_df.empty:
+            total_profit = 0.0
+        else:
+            total_profit = trades_df["profit"].sum()
+
+        rows.append({"isin": isin, "total_profit": total_profit})
+
+    profits_df = (
+        pd.DataFrame(rows)
+        .set_index("isin")
+        .sort_values("total_profit", ascending=False)
+    )
+
+    return profits_df
+
+def find_outlier_isins_IQR(
+    profits_df: pd.DataFrame,
+    factor: float = 1.5
+) -> pd.DataFrame:
+    """
+    Detect outlier ISINs using the IQR rule on total_profit.
+
+    Returns:
+        Subset of profits_df containing only outlier ISINs.
+    """
+    x = profits_df["total_profit"]
+
+    q1 = x.quantile(0.25)
+    q3 = x.quantile(0.75)
+    iqr = q3 - q1
+
+    lower_bound = q1 - factor * iqr
+    upper_bound = q3 + factor * iqr
+
+    mask_outlier = (x < lower_bound) | (x > upper_bound)
+    outliers_df = profits_df[mask_outlier].copy()
+
+    return outliers_df
+
+def plot_profit_distribution_with_outliers(
+    profits_df: pd.DataFrame,
+    outliers_df: pd.DataFrame
+) -> None:
+    """
+    Plot distribution of per-ISIN total profit at 0 latency and
+    highlight outlier ISINs.
+
+    profits_df: index = ISIN, column 'total_profit'
+    outliers_df: subset of profits_df with outliers
+    """
+    # --- 1) Histogram (distribution) ---
+    plt.figure(figsize=(10, 5))
+    sns.histplot(profits_df["total_profit"], kde=True)
+    plt.title("Distribution of Total Profit per ISIN (0 µs latency)")
+    plt.xlabel("Total Profit per ISIN")
+    plt.ylabel("Number of ISINs")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("report/profit_distribution_hist_0us.png")
+
+
+    # --- 2) Scatter with outliers highlighted ---
+    plt.figure(figsize=(12, 4))
+
+    # Small vertical jitter so points don't sit exactly on y=0
+    n = len(profits_df)
+    jitter = np.random.uniform(-0.05, 0.05, size=n)
+
+    # All ISINs in light color
+    plt.scatter(profits_df["total_profit"], jitter,
+                alpha=0.5, label="ISINs")
+
+    # Outliers in red, with labels
+    if not outliers_df.empty:
+        out_jitter = np.random.uniform(-0.05, 0.05, size=len(outliers_df))
+        plt.scatter(outliers_df["total_profit"], out_jitter,
+                    color="red", label="Outliers")
+
+        for (isin, row), y in zip(outliers_df.iterrows(), out_jitter):
+            x = row["total_profit"]
+            plt.text(x, y + 0.02, isin,
+                     fontsize=7, rotation=45, ha="left", va="bottom")
+
+    plt.title("Total Profit per ISIN at 0 µs latency (outliers highlighted)")
+    plt.xlabel("Total Profit per ISIN")
+    plt.yticks([])  # y-axis not meaningful here
+    plt.grid(True, axis="x", alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("report/profit_distribution_outliers_0us.png")
+    plt.show()
+
+
+
 
 if __name__ == "__main__":
     DATA = "DATA_BIG"
@@ -632,4 +755,20 @@ if __name__ == "__main__":
         debug=debug
     )
     print(top5_df)
+
+    # === Additional tasks to find outliers and plot distribution ===
+    print("\n=== Additional Analysis: Outlier Detection and Profit Distribution ===")
+    profits_0_latency = profit_per_isin_at_latency(
+        precomputed_by_isin=precomputed_by_isin,
+        latency_us=0,
+        debug=debug
+    )
+
+    # Find outliers
+    outliers_df = find_outlier_isins_IQR(profits_0_latency)
+    print("\nOutlier ISINs (IQR rule) at 0 latency:")
+    print(outliers_df)
+
+    # Plot distribution + outliers
+    plot_profit_distribution_with_outliers(profits_0_latency, outliers_df)
 

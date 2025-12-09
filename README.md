@@ -1,3 +1,16 @@
+# To execute the code first install the required packages:
+```
+pip3 install -r requirements.txt
+```
+# Then run the main script:
+```
+python3 main.py
+```
+Make sure the data files are in the expected directory structure as described in the assignment.
+
+The graphs will be stored as PNG files in the report directory.
+
+
 # Arbitrage Study – Workflow & Design Notes
 
 This project implements the arbitrage assignment everything is structured as a reproducible pipeline with clear stages:
@@ -363,10 +376,11 @@ latency_us
 50000         -6130.9423
 100000        -7277.6228
 ```
+A total of 1992 arbitrage opportunities were found across all ISINs.
 
 **Interpretation:**
 
-- With **0 latency**, the strategy could theoretically capture ~3,221 units of profit (ignoring fees).
+- With **0 latency**, the strategy could theoretically capture ~3,221 euros of profit (ignoring fees).
 - As latency increases, profit decays quickly; around a few milliseconds it crosses into negative territory.
 - This matches the economic intuition that **latency severely reduces the ability to capture micro-arbitrage**.
 
@@ -385,7 +399,7 @@ This visually shows:
 - a steep decline as latency increases,
 - and negative territory beyond a few ms.
 
-Image: ![Decay Chart](arbitrage_decay_chart.png)
+Image: ![Decay Chart](report/arbitrage_decay_chart.png)
 
 In theory we expect latency to hurt an arbitrageur, and indeed the global trend of the curve is clearly decreasing: as latency increases, total realized profit deteriorates and eventually turns negative.
 
@@ -424,12 +438,15 @@ ES0105065009       347.895
 ES0113900J37       215.194
 ```
 
-**Sanity check:**
+For **ES0177542018 (IAG)** , the high arbitrage profit at 0 latency fits well with the news around the event date. In the days before 7 November, some market commentary (for example, an article on 6 November) stressed that expectations for IAG’s Q3 results were very high, after several quarters of strong performance. A few days later, on 10 November, another article noted that weaker-than-expected leisure demand led to a fall in the share price after the results were released.
 
-- These ISINs are exactly those where:
-  - there are multiple venues (MICs),
-  - there are sufficient arbitrage windows,
-  - and the combination of spreads and available quantities generates meaningfully positive PnL at 0 latency.
-- Once latency is added, as shown in the Money Table and Decay Chart, these profits decline and eventually turn negative.
+For **ES0113211835 (BBVA)**, there is a clear corporate event that can justify the strong arbitrage result at 0 latency. On 7 November, BBVA paid the largest interim dividend in its history: €0.32 gross per share in cash, about 10% more than the previous year, with a total payout of roughly €1.8 billion to shareholders. On days like this there is usually a lot of trading, because many investors adjust or rebalance their positions around the dividend, some investors buy for yield, others sell after receiving the payment, and the stock tends to be very active.
+
+For **ES0105066007 (Cellnex)**, the large arbitrage profit at 0 latency can be related to important corporate news published on 6 November. Cellnex reported losses of around €263 million between January and September, which sounds negative at first glance. At the same time, the company also communicated positive aspects: strong operating and cash flow figures, confirmation of guidance for the full year, and a large shareholder remuneration plan of about €1 billion through dividends and share buybacks. This mix of negative and positive signals can easily lead to a lot of trading and different opinions in the market.
+
+For **ES0105065009 (Talgo)**, there was a very specific and “eventful” situation. The stock was suspended from trading for a while and later came back to the market with a strong jump in price. The CNMV halted trading around 11:40 while it requested and received relevant information. During the suspension, the market learned that a consortium led by Sidenor had bought almost 30% of the company at €4.25 per share, above the previous market price. When Talgo started trading again (around 12:40), the share price jumped more than 11% and moved close to that new reference level. This kind of trading halt followed by a sharp repricing usually brings a lot of volume and volatility when the stock reopens.
+
+All these cases have something in common: they are news or event days (earnings, dividend payment, big shareholder remuneration plan, trading suspension plus block purchase) that naturally generate heavy trading, rapid price moves and sometimes very different reactions across venues and investors. In such environments, prices on the various MICs do not always adjust at exactly the same time, and for short periods you can observe one venue with a higher bid while another still shows a lower ask. That is exactly the type of situation my simple arbitrage model is trying to capture, so it is quite reasonable that these ISINs show a high concentration of arbitrage opportunities on 7 November.
+
 
 ---
